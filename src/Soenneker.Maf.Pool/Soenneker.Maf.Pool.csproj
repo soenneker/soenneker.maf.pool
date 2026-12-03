@@ -46,7 +46,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Maf.Cache" Version="11.0.210" />
+        <PackageReference Include="Soenneker.Maf.Cache" Version="11.0.212" />
         <PackageReference Include="Soenneker.Utils.Delay" Version="11.0.115" />
     </ItemGroup>
 </Project>
