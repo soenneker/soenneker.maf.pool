@@ -25,35 +25,43 @@ public sealed class MafPool : IMafPool
 
     public async ValueTask<(AIAgent? agent, IMafPoolEntry? entry)> GetAvailable(string poolId, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        SubPool pool = _subPools.GetOrAdd(poolId, _ => new SubPool());
-
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            List<(string Key, IMafPoolEntry Entry)> candidates;
-
-            using (await pool.QueueLock.Lock(cancellationToken).NoSync())
+            if (!_subPools.TryGetValue(poolId, out SubPool? pool))
             {
-                candidates = new List<(string, IMafPoolEntry)>(pool.Entries.Count);
+                await DelayUtil.Delay(TimeSpan.FromMilliseconds(500), null, cancellationToken).NoSync();
+                continue;
+            }
 
-                foreach (string key in pool.OrderedKeys)
+            var candidates = pool.Candidates;
+            if (candidates is null)
+            {
+                using (await pool.QueueLock.Lock(cancellationToken).NoSync())
                 {
-                    if (!pool.Entries.TryGetValue(key, out IMafPoolEntry? entry))
-                        continue;
-                    candidates.Add((key, entry));
+                    candidates = pool.Candidates;
+                    if (candidates is null)
+                    {
+                        candidates = new (string Key, IMafPoolEntry Entry, string CacheKey)[pool.OrderedKeys.Count];
+                        int index = 0;
+                        foreach (string key in pool.OrderedKeys)
+                            candidates[index++] = (key, pool.Entries[key], GetCacheKey(poolId, key));
+
+                        pool.Candidates = candidates;
+                    }
                 }
             }
 
-            foreach ((string key, IMafPoolEntry entry) in candidates)
+            foreach ((string key, IMafPoolEntry entry, string cacheKey) in candidates)
             {
                 if (!await entry.IsAvailable(cancellationToken).NoSync())
                     continue;
 
-                if (!pool.Entries.TryGetValue(key, out IMafPoolEntry? stillLive) || !ReferenceEquals(stillLive, entry))
+                if (!_subPools.TryGetValue(poolId, out SubPool? active) || !ReferenceEquals(active, pool) ||
+                    !pool.Entries.TryGetValue(key, out IMafPoolEntry? stillLive) || !ReferenceEquals(stillLive, entry))
                     continue;
 
-                AIAgent agent = await _cache.Get(GetCacheKey(poolId, key), entry.Options, cancellationToken).NoSync();
+                AIAgent agent = await _cache.Get(cacheKey, entry.Options, cancellationToken).NoSync();
                 return (agent, entry);
             }
 
@@ -110,7 +118,7 @@ public sealed class MafPool : IMafPool
 
     public async ValueTask Add(string poolId, string entryKey, IMafPoolEntry entry, CancellationToken cancellationToken = default)
     {
-        SubPool pool = _subPools.GetOrAdd(poolId, _ => new SubPool());
+        SubPool pool = _subPools.GetOrAdd(poolId, static _ => new SubPool());
 
         using (await pool.QueueLock.Lock(cancellationToken).NoSync())
         {
@@ -118,6 +126,7 @@ public sealed class MafPool : IMafPool
             {
                 LinkedListNode<string> node = pool.OrderedKeys.AddLast(entryKey);
                 pool.NodeMap[entryKey] = node;
+                pool.Candidates = null;
             }
         }
     }
@@ -132,11 +141,9 @@ public sealed class MafPool : IMafPool
             if (!pool.Entries.TryRemove(entryKey, out _))
                 return false;
 
-            if (pool.NodeMap.TryGetValue(entryKey, out LinkedListNode<string>? node))
-            {
+            pool.Candidates = null;
+            if (pool.NodeMap.Remove(entryKey, out LinkedListNode<string>? node))
                 pool.OrderedKeys.Remove(node);
-                pool.NodeMap.Remove(entryKey);
-            }
         }
 
         await _cache.Remove(GetCacheKey(poolId, entryKey), cancellationToken).NoSync();
@@ -148,10 +155,11 @@ public sealed class MafPool : IMafPool
         if (!_subPools.TryRemove(poolId, out SubPool? pool))
             return;
 
-        List<string> keys;
+        LinkedList<string> keys;
         using (await pool.QueueLock.Lock(cancellationToken).NoSync())
         {
-            keys = [.. pool.Entries.Keys];
+            keys = pool.OrderedKeys;
+            pool.Candidates = null;
             pool.Entries.Clear();
             pool.OrderedKeys = [];
             pool.NodeMap.Clear();
