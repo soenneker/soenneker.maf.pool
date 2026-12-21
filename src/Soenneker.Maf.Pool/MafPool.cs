@@ -73,7 +73,12 @@ public sealed class MafPool : IMafPool
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (waitTimeout == Timeout.InfiniteTimeSpan)
+            return await GetAvailable(poolId, cancellationToken).NoSync();
+
+        using var timeout = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : new CancellationTokenSource();
         timeout.CancelAfter(waitTimeout);
 
         try
@@ -93,10 +98,10 @@ public sealed class MafPool : IMafPool
 
     public async ValueTask<Dictionary<string, (int Second, int Minute, int Day)>> GetRemainingQuotas(string poolId, CancellationToken cancellationToken = default)
     {
-        var result = new Dictionary<string, (int, int, int)>();
-
         if (!_subPools.TryGetValue(poolId, out SubPool? pool))
-            return result;
+            return [];
+
+        var result = new Dictionary<string, (int, int, int)>(pool.Candidates?.Length ?? 0);
 
         foreach (KeyValuePair<string, IMafPoolEntry> kvp in pool.Entries)
         {

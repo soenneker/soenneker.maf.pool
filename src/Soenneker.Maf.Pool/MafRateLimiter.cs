@@ -12,25 +12,32 @@ namespace Soenneker.Maf.Pool;
 /// <inheritdoc cref="IMafRateLimiter" />
 public sealed class MafRateLimiter : IMafRateLimiter
 {
-    private readonly Queue<DateTimeOffset> _secondWindow = new();
-    private readonly Queue<DateTimeOffset> _minuteWindow = new();
-    private readonly Queue<DateTimeOffset> _dayWindow = new();
-    private readonly Queue<(DateTimeOffset Timestamp, int Tokens)> _tokenDayWindow = new();
-
-    private readonly int? _requestsPerSecond;
-    private readonly int? _requestsPerMinute;
-    private readonly int? _requestsPerDay;
-    private readonly int? _tokensPerDay;
-
-    private readonly AsyncLock _lock = new();
+    private readonly Queue<long>? _seconds;
+    private readonly Queue<long>? _minutes;
+    private readonly Queue<long>? _days;
+    private readonly Queue<(long Timestamp, int Tokens)>? _tokenDays;
+    private readonly int _secondLimit;
+    private readonly int _minuteLimit;
+    private readonly int? _dayLimit;
+    private readonly int _tokenLimit;
+    private readonly AsyncLock? _lock;
     private long _tokenSum;
 
     public MafRateLimiter(MafOptions options)
     {
-        _requestsPerSecond = options.RequestsPerSecond;
-        _requestsPerMinute = options.RequestsPerMinute;
-        _requestsPerDay = options.RequestsPerDay;
-        _tokensPerDay = options.TokensPerDay;
+        _secondLimit = options.RequestsPerSecond ?? int.MaxValue;
+        _minuteLimit = options.RequestsPerMinute ?? int.MaxValue;
+        _dayLimit = options.RequestsPerDay;
+        _tokenLimit = options.TokensPerDay ?? int.MaxValue;
+
+        if (options.RequestsPerSecond.HasValue) _seconds = new();
+        if (options.RequestsPerMinute.HasValue) _minutes = new();
+        // One token record is enqueued per accepted request, with the same daily cutoff.
+        if (options.TokensPerDay.HasValue) _tokenDays = new();
+        else if (options.RequestsPerDay.HasValue) _days = new();
+
+        if (_seconds != null || _minutes != null || _days != null || _tokenDays != null)
+            _lock = new AsyncLock();
     }
 
     public ValueTask<bool> TryConsume(CancellationToken cancellationToken = default) => TryConsume(1, cancellationToken);
@@ -41,46 +48,25 @@ public sealed class MafRateLimiter : IMafRateLimiter
     /// <param name="tokens">Tokens for the try consume operation.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>true if the requested update was applied; otherwise, false.</returns>
-    public async ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default)
+    public ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default) =>
+        _lock is null ? ValueTask.FromResult(true) : TryConsumeLimited(tokens, cancellationToken);
+
+    private async ValueTask<bool> TryConsumeLimited(int tokens, CancellationToken cancellationToken)
     {
-        if (_requestsPerSecond is null && _requestsPerMinute is null && _requestsPerDay is null && _tokensPerDay is null)
+        using (await _lock!.Lock(cancellationToken).NoSync())
         {
-            return true;
-        }
-
-        using (await _lock.Lock(cancellationToken).NoSync())
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-
-            CleanupWindow(_secondWindow, now.Ticks - TimeSpan.TicksPerSecond);
-            CleanupWindow(_minuteWindow, now.Ticks - TimeSpan.TicksPerMinute);
-            CleanupWindow(_dayWindow, now.Ticks - TimeSpan.TicksPerDay);
-            CleanupTokenWindow(_tokenDayWindow, now.Ticks - TimeSpan.TicksPerDay);
-
-            if (_requestsPerSecond is int rps && _secondWindow.Count >= rps)
+            long now = DateTime.UtcNow.Ticks;
+            Cleanup(now);
+            if (_seconds?.Count >= _secondLimit || _minutes?.Count >= _minuteLimit ||
+                DailyCount >= _dayLimit || (_tokenDays is not null && _tokenSum + tokens > _tokenLimit))
                 return false;
 
-            if (_requestsPerMinute is int rpm && _minuteWindow.Count >= rpm)
-                return false;
-
-            if (_requestsPerDay is int rpd && _dayWindow.Count >= rpd)
-                return false;
-
-            if (_tokensPerDay is int tpd && GetTokenSum() + tokens > tpd)
-                return false;
-
-            var ts = new DateTimeOffset(now.Ticks, TimeSpan.Zero);
-
-            if (_requestsPerSecond is not null)
-                _secondWindow.Enqueue(ts);
-            if (_requestsPerMinute is not null)
-                _minuteWindow.Enqueue(ts);
-            if (_requestsPerDay is not null)
-                _dayWindow.Enqueue(ts);
-
-            if (_tokensPerDay is not null)
+            _seconds?.Enqueue(now);
+            _minutes?.Enqueue(now);
+            _days?.Enqueue(now);
+            if (_tokenDays is not null)
             {
-                _tokenDayWindow.Enqueue((ts, tokens));
+                _tokenDays.Enqueue((now, tokens));
                 _tokenSum += tokens;
             }
 
@@ -90,37 +76,42 @@ public sealed class MafRateLimiter : IMafRateLimiter
 
     public async ValueTask<(int Second, int Minute, int Day)> GetRemaining(CancellationToken cancellationToken = default)
     {
+        if (_lock is null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return (int.MaxValue, int.MaxValue, int.MaxValue);
+        }
+
         using (await _lock.Lock(cancellationToken).NoSync())
         {
-            long nowTicks = DateTimeOffset.UtcNow.Ticks;
-
-            CleanupWindow(_secondWindow, nowTicks - TimeSpan.TicksPerSecond);
-            CleanupWindow(_minuteWindow, nowTicks - TimeSpan.TicksPerMinute);
-            CleanupWindow(_dayWindow, nowTicks - TimeSpan.TicksPerDay);
-            CleanupTokenWindow(_tokenDayWindow, nowTicks - TimeSpan.TicksPerDay);
-
-            int secondRemaining = _requestsPerSecond.HasValue ? Math.Max(0, _requestsPerSecond.Value - _secondWindow.Count) : int.MaxValue;
-            int minuteRemaining = _requestsPerMinute.HasValue ? Math.Max(0, _requestsPerMinute.Value - _minuteWindow.Count) : int.MaxValue;
-            int dayRemaining = _requestsPerDay.HasValue ? Math.Max(0, _requestsPerDay.Value - _dayWindow.Count) : int.MaxValue;
-
-            return (secondRemaining, minuteRemaining, dayRemaining);
+            Cleanup(DateTime.UtcNow.Ticks);
+            return (Math.Max(0, _secondLimit - (_seconds?.Count ?? 0)),
+                Math.Max(0, _minuteLimit - (_minutes?.Count ?? 0)),
+                _dayLimit is int limit ? Math.Max(0, limit - DailyCount) : int.MaxValue);
         }
     }
 
-    private static void CleanupWindow(Queue<DateTimeOffset> window, long cutoffTicks)
-    {
-        while (window.TryPeek(out DateTimeOffset ts) && ts.Ticks < cutoffTicks)
-            window.TryDequeue(out _);
-    }
+    private int DailyCount => _days?.Count ?? _tokenDays?.Count ?? 0;
 
-    private void CleanupTokenWindow(Queue<(DateTimeOffset Timestamp, int Tokens)> window, long cutoffTicks)
+    private void Cleanup(long now)
     {
-        while (window.TryPeek(out (DateTimeOffset Timestamp, int Tokens) item) && item.Timestamp.Ticks < cutoffTicks)
+        if (_seconds is not null) CleanupWindow(_seconds, now - TimeSpan.TicksPerSecond);
+        if (_minutes is not null) CleanupWindow(_minutes, now - TimeSpan.TicksPerMinute);
+        long cutoff = now - TimeSpan.TicksPerDay;
+        if (_days is not null) CleanupWindow(_days, cutoff);
+        if (_tokenDays is not null)
         {
-            window.Dequeue();
-            _tokenSum -= item.Tokens;
+            while (_tokenDays.TryPeek(out var item) && item.Timestamp < cutoff)
+            {
+                _tokenDays.Dequeue();
+                _tokenSum -= item.Tokens;
+            }
         }
     }
 
-    private long GetTokenSum() => _tokenSum;
+    private static void CleanupWindow(Queue<long> window, long cutoff)
+    {
+        while (window.TryPeek(out long timestamp) && timestamp < cutoff)
+            window.Dequeue();
+    }
 }
