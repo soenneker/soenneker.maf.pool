@@ -7,7 +7,8 @@ namespace Soenneker.Maf.Pool;
 
 internal sealed class SubPool
 {
-    public readonly ConcurrentDictionary<string, IMafPoolEntry> Entries = new();
+    // QueueLock serializes writes. Concurrent readers do not need separate lock stripes.
+    public readonly ConcurrentDictionary<string, IMafPoolEntry> Entries = new(concurrencyLevel: 1, capacity: 31);
     public LinkedList<string> OrderedKeys = [];
     public readonly Dictionary<string, LinkedListNode<string>> NodeMap = new();
     public readonly AsyncLock QueueLock = new();
