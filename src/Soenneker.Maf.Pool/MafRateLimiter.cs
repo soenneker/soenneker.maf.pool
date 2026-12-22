@@ -51,30 +51,57 @@ public sealed class MafRateLimiter : IMafRateLimiter
     public ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default) =>
         _lock is null ? ValueTask.FromResult(true) : TryConsumeLimited(tokens, cancellationToken);
 
-    private async ValueTask<bool> TryConsumeLimited(int tokens, CancellationToken cancellationToken)
+    private ValueTask<bool> TryConsumeLimited(int tokens, CancellationToken cancellationToken)
     {
-        using (await _lock!.Lock(cancellationToken).NoSync())
-        {
-            long now = DateTime.UtcNow.Ticks;
-            Cleanup(now);
-            if (_seconds?.Count >= _secondLimit || _minutes?.Count >= _minuteLimit ||
-                DailyCount >= _dayLimit || (_tokenDays is not null && _tokenSum + tokens > _tokenLimit))
-                return false;
+        if (cancellationToken.IsCancellationRequested || !_lock!.TryLock(out Releaser lease))
+            return ConsumeSlow(tokens, cancellationToken);
 
-            _seconds?.Enqueue(now);
-            _minutes?.Enqueue(now);
-            _days?.Enqueue(now);
-            if (_tokenDays is not null)
-            {
-                _tokenDays.Enqueue((now, tokens));
-                _tokenSum += tokens;
-            }
-
-            return true;
-        }
+        using (lease)
+            return ValueTask.FromResult(ConsumeUnderLock(tokens));
     }
 
-    public async ValueTask<(int Second, int Minute, int Day)> GetRemaining(CancellationToken cancellationToken = default)
+    private async ValueTask<bool> ConsumeSlow(int tokens, CancellationToken cancellationToken)
+    {
+        using (await _lock!.Lock(cancellationToken).NoSync())
+            return ConsumeUnderLock(tokens);
+    }
+
+    private bool ConsumeUnderLock(int tokens)
+    {
+        long now = DateTime.UtcNow.Ticks;
+        Cleanup(now);
+        if (_seconds?.Count >= _secondLimit || _minutes?.Count >= _minuteLimit ||
+            DailyCount >= _dayLimit || (_tokenDays is not null && _tokenSum + tokens > _tokenLimit))
+            return false;
+
+        _seconds?.Enqueue(now);
+        _minutes?.Enqueue(now);
+        _days?.Enqueue(now);
+        if (_tokenDays is not null && (tokens != 0 || _dayLimit.HasValue))
+        {
+            _tokenDays.Enqueue((now, tokens));
+            _tokenSum += tokens;
+        }
+
+        return true;
+    }
+
+    public ValueTask<(int Second, int Minute, int Day)> GetRemaining(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return RemainingSlow(cancellationToken);
+
+        if (_lock is null)
+            return ValueTask.FromResult((int.MaxValue, int.MaxValue, int.MaxValue));
+
+        if (!_lock.TryLock(out Releaser lease))
+            return RemainingSlow(cancellationToken);
+
+        using (lease)
+            return ValueTask.FromResult(RemainingUnderLock());
+    }
+
+    private async ValueTask<(int Second, int Minute, int Day)> RemainingSlow(CancellationToken cancellationToken)
     {
         if (_lock is null)
         {
@@ -83,12 +110,15 @@ public sealed class MafRateLimiter : IMafRateLimiter
         }
 
         using (await _lock.Lock(cancellationToken).NoSync())
-        {
-            Cleanup(DateTime.UtcNow.Ticks);
-            return (Math.Max(0, _secondLimit - (_seconds?.Count ?? 0)),
-                Math.Max(0, _minuteLimit - (_minutes?.Count ?? 0)),
-                _dayLimit is int limit ? Math.Max(0, limit - DailyCount) : int.MaxValue);
-        }
+            return RemainingUnderLock();
+    }
+
+    private (int Second, int Minute, int Day) RemainingUnderLock()
+    {
+        Cleanup(DateTime.UtcNow.Ticks);
+        return (Math.Max(0, _secondLimit - (_seconds?.Count ?? 0)),
+            Math.Max(0, _minuteLimit - (_minutes?.Count ?? 0)),
+            _dayLimit is int limit ? Math.Max(0, limit - DailyCount) : int.MaxValue);
     }
 
     private int DailyCount => _days?.Count ?? _tokenDays?.Count ?? 0;

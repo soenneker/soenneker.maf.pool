@@ -6,6 +6,18 @@ namespace Soenneker.Maf.Pool.Tests;
 public sealed class MafRateLimiterTests
 {
     [Test]
+    public async Task Zero_token_requests_still_use_the_daily_request_budget()
+    {
+        var limiter = new MafRateLimiter(new MafOptions { RequestsPerDay = 2, TokensPerDay = 3 });
+        await Assert.That(await limiter.TryConsume(0)).IsTrue();
+        await Assert.That(await limiter.TryConsume(4)).IsFalse();
+        await Assert.That((await limiter.GetRemaining()).Day).IsEqualTo(1);
+        await Assert.That(await limiter.TryConsume(2)).IsTrue();
+        await Assert.That(await limiter.TryConsume(0)).IsFalse();
+        await Assert.That((await limiter.GetRemaining()).Day).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Daily_windows_count_accepted_requests_once()
     {
         var limiter = new MafRateLimiter(new MafOptions { RequestsPerDay = 2, TokensPerDay = 5 });
